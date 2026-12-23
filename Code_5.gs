@@ -2,13 +2,24 @@ const SHEET_ID = "1lTpW--FU6z3_4lTZkEUs9IF5Y8zOkLfLphcacPnax8A";
 const FOLDER_ID = "16s8rh0qPPDcGctOzgURWi9DHnoACzUgS";
 const ADMIN_PW = PropertiesService.getScriptProperties().getProperty('ADMIN_PW');
 
+// 관리자 비밀번호 확인 (속성이 비어 있으면 아무도 통과하지 못함)
+function isAdmin(data) {
+  return !!ADMIN_PW && data.pw === ADMIN_PW;
+}
+
+// 관리자만 실행할 수 있는 요청 (deleteRow는 아래 handleDeleteRow에서 따로 확인)
+const ADMIN_ONLY = ["updateStatus", "bulkUpdateStatus", "saveMembers", "clearAllData",
+  "saveCategories", "saveBubbleNotice", "saveDeptCode", "getDeptCodes", "deleteDeptCode"];
+
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
 
     let result;
-    if (data.action === "checkAdmin") {
-      result = { success: data.pw === ADMIN_PW };
+    if (ADMIN_ONLY.indexOf(data.action) > -1 && !isAdmin(data)) {
+      result = { success: false, error: "권한 없음" };
+    } else if (data.action === "checkAdmin") {
+      result = { success: isAdmin(data) };
     } else if (data.action === "submit") {
       result = handleSubmit(data);
     } else if (data.action === "getAll") {
@@ -18,7 +29,7 @@ function doPost(e) {
     } else if (data.action === "bulkUpdateStatus") {
       result = handleBulkUpdateStatus(data);
     } else if (data.action === "saveBubbleNotice") {
-      result = data.pw === ADMIN_PW ? handleSaveBubbleNotice(data) : { success: false, error: "권한 없음" };
+      result = handleSaveBubbleNotice(data);
     } else if (data.action === "deleteRow") {
       result = handleDeleteRow(data);
     } else if (data.action === "getMembers") {
@@ -34,11 +45,11 @@ function doPost(e) {
     } else if (data.action === "getCategories") {
       result = handleGetCategories();
     } else if (data.action === "saveDeptCode") {
-      result = data.pw === ADMIN_PW ? handleSaveDeptCode(data) : { success: false, error: "권한 없음" };
+      result = handleSaveDeptCode(data);
     } else if (data.action === "getDeptCodes") {
-      result = data.pw === ADMIN_PW ? handleGetDeptCodes() : { success: false, error: "권한 없음" };
+      result = handleGetDeptCodes();
     } else if (data.action === "deleteDeptCode") {
-      result = data.pw === ADMIN_PW ? handleDeleteDeptCode(data) : { success: false, error: "권한 없음" };
+      result = handleDeleteDeptCode(data);
     } else if (data.action === "verifyDeptCode") {
       result = handleVerifyDeptCode(data);
     } else {
@@ -95,6 +106,16 @@ function handleSubmit(data) {
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(["ID","부서","사번","이름","분야","활동항목","건수","마일리지","상태","메모","증빙파일명","증빙파일URL","신청일시","반려사유"]);
     sheet.getRange(1, 1, 1, 14).setFontWeight("bold").setBackground("#0f2557").setFontColor("white");
+  }
+
+  // 근무시간 내 봉사활동은 자원봉사대 회원과 중복 신청 불가 (반려 건은 제외하고 판단)
+  if (String(data.itemName).trim() === "봉사활동 - 근무시간 내" && sheet.getLastRow() > 1) {
+    const isMember = sheet.getDataRange().getValues().slice(1).some(r =>
+      String(r[2]).trim() === String(data.empNo).trim()
+      && String(r[3]).trim() === String(data.name).trim()
+      && String(r[5]).trim() === "봉사활동 - 자원봉사대 회원"
+      && r[8] !== "반려");
+    if (isMember) return { success: false, error: "DUP_VOLUNTEER" };
   }
 
   let fileUrl = "";
@@ -258,6 +279,11 @@ function handleDeleteRow(data) {
   const rows = sheet.getDataRange().getValues();
   for (let i = 1; i < rows.length; i++) {
     if (rows[i][0] === data.id) {
+      // 직원은 본인(사번·이름 일치)의 '대기' 건만 삭제 가능, 그 외는 관리자만
+      const isOwnPending = rows[i][8] === "대기"
+        && String(rows[i][2]).trim() === String(data.empNo || "").trim()
+        && String(rows[i][3]).trim() === String(data.name || "").trim();
+      if (!isAdmin(data) && !isOwnPending) return { success: false, error: "권한 없음" };
       sheet.deleteRow(i + 1);
       return { success: true };
     }

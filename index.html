@@ -684,6 +684,12 @@ const DEPTS = ["사장","이사","안전감사팀","기획조정실","전략기�
 
 // 같은 사람 판별 키: 사번+이름 (부서를 옮겨도 예전 실적이 한 사람으로 합쳐지도록)
 function personKey(a){ return String(a["사번"]||"").trim()+"__"+String(a["이름"]||"").trim(); }
+// 자원봉사대 회원은 근무시간 내 봉사활동을 중복 인정하지 않는다 (근무시간 외는 인정)
+const VOL_MEMBER="봉사활동 - 자원봉사대 회원", VOL_IN="봉사활동 - 근무시간 내";
+const DUP_VOL_MSG="근무시간 내 봉사활동은 자원봉사대 회원과 중복 신청할 수 없습니다.";
+function volMemberKeys(list){ // 승인된 자원봉사대 회원
+  return new Set(list.filter(a=>String(a["활동항목"]||"").trim()===VOL_MEMBER).map(personKey));
+}
 // 항목별 한도(점수) 적용 합계: 사람×활동항목별로 합산한 뒤 한도를 넘으면 한도까지만 인정
 function itemLimitOf(name){
   const nm=String(name||"").trim();
@@ -701,23 +707,25 @@ function cappedScores(list){ // → {personKey: {항목명: 인정점수}}
     const lim=itemLimitOf(nm);
     if(lim && sc[nm]>lim) sc[nm]=lim;
   }));
+  volMemberKeys(list).forEach(k=>{ if(raw[k][VOL_IN]) raw[k][VOL_IN]=0; });
   return raw;
 }
 // 한 사람의 승인 건 중 한도에 걸린 항목 목록 → [{name, raw, limit, capped}]
 function capDetails(list){
   const r2=v=>Math.round(v*100)/100, sums={};
   list.forEach(a=>{ const nm=String(a["활동항목"]||"").trim(); sums[nm]=(sums[nm]||0)+(parseFloat(a["마일리지"])||0); });
-  return Object.keys(sums).map(nm=>({name:nm, raw:r2(sums[nm]), limit:itemLimitOf(nm)}))
-    .filter(d=>d.limit && d.raw>d.limit).map(d=>({...d, capped:d.limit}));
+  const dup=volMemberKeys(list).size>0;
+  return Object.keys(sums).map(nm=>({name:nm, raw:r2(sums[nm]), limit:itemLimitOf(nm), dup:dup&&nm===VOL_IN}))
+    .filter(d=>d.dup ? d.raw>0 : d.limit && d.raw>d.limit).map(d=>({...d, capped:d.dup?0:d.limit}));
 }
 function capDetailsHtml(list){
   const ds=capDetails(list);
   if(!ds.length) return '';
   return `<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:10px 14px;margin-bottom:12px">
-    <div style="font-size:12px;font-weight:700;color:#b45309;margin-bottom:6px">⚠ 항목별 한도 적용 내역</div>
+    <div style="font-size:12px;font-weight:700;color:#b45309;margin-bottom:6px">⚠ 한도·중복 적용 내역</div>
     ${ds.map(d=>`<div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#475569;padding:2px 0">
       <span>${d.name}</span>
-      <span style="white-space:nowrap">신청 <b>${d.raw}점</b> → 한도 ${d.limit}점 적용 <b style="color:#16a34a">${d.capped}점</b> <span style="color:#ef4444">(−${Math.round((d.raw-d.capped)*100)/100}점)</span></span>
+      <span style="white-space:nowrap">신청 <b>${d.raw}점</b> → ${d.dup?"자원봉사대 중복 제외":`한도 ${d.limit}점 적용`} <b style="color:#16a34a">${d.capped}점</b> <span style="color:#ef4444">(−${Math.round((d.raw-d.capped)*100)/100}점)</span></span>
     </div>`).join('')}
   </div>`;
 }
@@ -729,12 +737,13 @@ function groupByItem(list){
   list.forEach(a=>{ const nm=String(a["활동항목"]||"").trim(); (g[nm]=g[nm]||{name:nm, cat:a["분야"]||"", items:[]}).items.push(a); });
   return Object.values(g).sort((x,y)=>((order[x.name]??9999)-(order[y.name]??9999))||x.name.localeCompare(y.name));
 }
-function itemGroupHeader(grp){
+function itemGroupHeader(grp, approvedList){
   const r2=v=>Math.round(v*100)/100;
   const ap=grp.items.filter(a=>a["상태"]==="승인");
   const raw=r2(ap.reduce((s,a)=>s+(parseFloat(a["마일리지"])||0),0));
   const lim=itemLimitOf(grp.name);
-  const got=lim&&raw>lim?lim:raw;
+  const dup=grp.name===VOL_IN && volMemberKeys(approvedList||[]).size>0;
+  const got=dup?0:lim&&raw>lim?lim:raw;
   return `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;background:#f1f5f9;border-radius:6px;padding:7px 12px;margin:10px 0 4px">
     <span style="font-size:13px;font-weight:700;color:#0f2557">${grp.name} <span style="font-weight:400;color:#64748b;font-size:12px">· ${grp.cat} · ${grp.items.length}건</span></span>
     <span style="font-size:12px;color:#475569;white-space:nowrap">승인 <b style="color:#16a34a">${got}점</b>${got<raw?` <span style="color:#b45309">(신청 ${raw}점)</span>`:''}${lim?` <span style="color:#94a3b8">/ 한도 ${lim}점</span>`:''}</span>
@@ -782,7 +791,12 @@ function hideLoading() {
 const RETRYABLE_ACTIONS = ["getAll","getMembers","getCategories","getStorageInfo",
   "getDeptCodes","checkAdmin","verifyDeptCode","updateStatus","bulkUpdateStatus"];
 
+// 관리자 로그인 상태에서는 아래 요청에 비밀번호를 함께 보낸다 (서버가 확인)
+const ADMIN_ACTIONS = ["updateStatus","bulkUpdateStatus","deleteRow","saveMembers",
+  "clearAllData","saveCategories"];
+
 async function apiCall(data) {
+  if(window._adminPw && ADMIN_ACTIONS.indexOf(data.action) > -1) data = { ...data, pw: window._adminPw };
   const max = RETRYABLE_ACTIONS.indexOf(data.action) > -1 ? 3 : 1;
   let lastErr;
   for(let i = 1; i <= max; i++){
@@ -1149,13 +1163,17 @@ async function submitAllActivities() {
     });
   }
 
+  const has=nm=>toSubmit.some(t=>t.itemName===nm);
+  if(has(VOL_MEMBER) && has(VOL_IN)) return alert(DUP_VOL_MSG+"\n둘 중 하나를 삭제해 주세요.");
+
   showLoading(`0 / ${toSubmit.length}건 저장 중...`);
-  let success=0;
+  let success=0, dup=0;
   for(let i=0;i<toSubmit.length;i++){
     document.getElementById("loading-msg").textContent=`${i+1} / ${toSubmit.length}건 저장 중...`;
     try{
       const res=await apiCall(toSubmit[i]);
       if(res.success) success++;
+      else if(res.error==="DUP_VOLUNTEER") dup++;
       else if(res.error==="STORAGE_FULL"){
         hideLoading();
         alert("❌ Google Drive 용량이 부족합니다!\n관리자에게 문의하거나 연말 초기화 후 다시 시도해주세요.");
@@ -1164,10 +1182,11 @@ async function submitAllActivities() {
     }catch(e){}
   }
   hideLoading();
-  if(success===toSubmit.length){ localStorage.removeItem(DRAFT_KEY);
+  if(dup) alert(DUP_VOL_MSG+`\n${dup}건은 저장하지 않았습니다.`+(success?` 나머지 ${success}건은 저장되었으니 다시 신청하지 마세요.`:""));
+  if(success && success+dup===toSubmit.length){ localStorage.removeItem(DRAFT_KEY);
     document.getElementById("submit-form").style.display="none";
     document.getElementById("done-screen").style.display="block";
-  } else {
+  } else if(success+dup<toSubmit.length){
     alert(`${toSubmit.length}건 중 ${success}건 저장 완료, ${toSubmit.length-success}건 실패.\n다시 시도해주세요.`);
   }
 }
@@ -1378,6 +1397,7 @@ async function submitBulk() {
   // 첨부파일(여러 개 가능)은 이미 Base64로 읽어둠. 첫 성공 신청에서 업로드하고 나머지는 같은 URL 공유
   const attach = attachPayload(bulkAttachFiles);
   let success = 0;
+  const dupNames = [];
   let sharedFileUrl = "", sharedFileName = "";
   for(let i=0; i<validMembers.length; i++) {
     document.getElementById("loading-msg").textContent = `${i+1} / ${validMembers.length}명 처리 중...`;
@@ -1399,6 +1419,7 @@ async function submitBulk() {
       const res = await apiCall(payload);
       if (!sharedFileUrl && res.fileUrl) { sharedFileUrl = res.fileUrl; sharedFileName = res.fileName || attach.fileName; }
       if(res.success) success++;
+      else if(res.error==="DUP_VOLUNTEER") dupNames.push(validMembers[i].name);
       else if(res.error==="STORAGE_FULL"){
         hideLoading();
         alert("❌ Google Drive 용량이 부족합니다!\n관리자 페이지에서 용량을 확인해주세요.");
@@ -1407,7 +1428,7 @@ async function submitBulk() {
     } catch(e){}
   }
   hideLoading();
-  alert(`✅ 일괄 신청 완료!\n${validMembers.length}명 중 ${success}명 성공${success<validMembers.length?" / "+(validMembers.length-success)+"명 실패":""}`);
+  alert(`✅ 일괄 신청 완료!\n${validMembers.length}명 중 ${success}명 성공${success<validMembers.length?" / "+(validMembers.length-success)+"명 실패":""}${dupNames.length?`\n\n${DUP_VOL_MSG}\n제외: ${dupNames.join(", ")}`:""}`);
 }
 
 // ── 임시저장 ─────────────────────────────────────
@@ -1516,13 +1537,14 @@ async function doLookup() {
     if(!res.success){ alert("조회 실패: "+(res.error||"")); return; }
     const all=res.data||[];
     const found=all.filter(a=>String(a["사번"]).trim()===empno&&String(a["이름"]).trim()===name); // 부서 이동자도 예전 실적 포함
+    window._lookup={empNo:empno,name:name}; // 본인 신청 삭제 때 서버 확인용
     const statusMap={승인:{label:"승인",color:"#16a34a",bg:"#f0fdf4"},대기:{label:"검토 대기",color:"#d97706",bg:"#fffbeb"},반려:{label:"반려",color:"#ef4444",bg:"#fef2f2"}};
     if(!found.length){ el.innerHTML=`<div class="card empty"><div style="font-size:36px;margin-bottom:8px">🔍</div><div style="font-weight:600;color:#64748b">신청 내역이 없습니다</div><div style="font-size:13px;margin-top:4px">입력 정보를 다시 확인해주세요.</div></div>`; return; }
     const approved=found.filter(a=>a["상태"]==="승인");
     const pending=found.filter(a=>a["상태"]==="대기");
     const rawTotal=approved.reduce((s,a)=>s+(Number(a["마일리지"])||0),0);
     const total=cappedSum(approved);
-    const capNote=rawTotal>total?`<div style="font-size:11px;opacity:0.85;margin-top:2px">항목별 한도 적용 (신청 합계 ${rawTotal}점)</div>`:'';
+    const capNote=rawTotal>total?`<div style="font-size:11px;opacity:0.85;margin-top:2px">한도·중복 적용 (신청 합계 ${rawTotal}점)</div>`:'';
     el.innerHTML=`
       <div class="summary-banner">
         <div><div style="font-size:13px;opacity:0.8">${dept} · ${empno}</div><div style="font-size:20px;font-weight:700;margin-top:2px">${name} 님</div></div>
@@ -1534,7 +1556,7 @@ async function doLookup() {
       </div>
       <div class="card"><div style="font-weight:700;color:#0f2557;margin-bottom:14px">신청 내역</div>
         ${capDetailsHtml(approved)}
-        ${groupByItem(found).map(grp=>itemGroupHeader(grp)+grp.items.map(a=>{const s=statusMap[a["상태"]]||statusMap["대기"]; return`<div class="activity-card">
+        ${groupByItem(found).map(grp=>itemGroupHeader(grp,approved)+grp.items.map(a=>{const s=statusMap[a["상태"]]||statusMap["대기"]; return`<div class="activity-card">
           <div style="display:flex;justify-content:space-between;align-items:flex-start">
             <div>
               <div style="font-size:13px;font-weight:600;color:#1e293b">${a["활동항목"]}</div>
@@ -1663,6 +1685,7 @@ async function executeYearReset() {
 }
 
 function adminLogout() {
+  window._adminPw = "";
   document.getElementById("admin-login").style.display="block";
   document.getElementById("admin-panel").style.display="none";
   document.getElementById("pw-input").value="";
@@ -1850,7 +1873,7 @@ function applyFilters() {
     const approvedCnt = person.items.filter(a=>a["상태"]==="승인").length;
     const rejectedCnt = person.items.filter(a=>a["상태"]==="반려").length;
 
-    const rows = groupByItem(person.items).map(grp=>`<div style="padding:0 16px">${itemGroupHeader(grp)}</div>`+grp.items.map(a=>{
+    const rows = groupByItem(person.items).map(grp=>`<div style="padding:0 16px">${itemGroupHeader(grp,approvedItems)}</div>`+grp.items.map(a=>{
       const s=statusMap[a["상태"]]||statusMap["대기"];
       const id=a["ID"];
       return `<div style="padding:12px 16px;border-bottom:1px solid #f1f5f9;background:white">
@@ -1902,7 +1925,7 @@ function applyFilters() {
         </div>
         <div style="display:flex;align-items:center;gap:12px">
           <div style="text-align:right">
-            <div style="font-size:11px;color:#94a3b8">승인${approvedRaw>approvedTotal?` <span style="color:#b45309">(신청 ${approvedRaw}점 → 한도 적용)</span>`:''}</div>
+            <div style="font-size:11px;color:#94a3b8">승인${approvedRaw>approvedTotal?` <span style="color:#b45309">(신청 ${approvedRaw}점 → 한도·중복 적용)</span>`:''}</div>
             <div style="font-size:18px;font-weight:800;color:#16a34a">${approvedTotal}<span style="font-size:12px;font-weight:400">점</span></div>
           </div>
           <button onclick="deletePersonAll('${key}','${person.name}',event)" style="background:#fff0f0;color:#ef4444;border:1px solid #fecaca;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;font-family:inherit;font-weight:600;white-space:nowrap" title="${person.name} 전체 삭제">🗑 전체</button>
@@ -2036,8 +2059,9 @@ async function deleteActivity(id, event) {
   const openKeys = getOpenPersonKeys();
   showLoading("삭제 중...");
   try {
-    await apiCall({action:"deleteRow", id});
+    const res = await apiCall({action:"deleteRow", id});
     hideLoading();
+    if(!res.success) alert("삭제 실패: " + (res.error||""));
     await renderAdminPanel(openKeys);
   } catch(e) {
     hideLoading();
@@ -2049,8 +2073,9 @@ async function deleteMy(id) {
   if(!confirm("이 신청 내역을 삭제할까요?\n삭제 후에는 되돌릴 수 없습니다.")) return;
   showLoading("삭제 중...");
   try {
-    await apiCall({action:"deleteRow", id});
+    const res = await apiCall({action:"deleteRow", id, ...(window._lookup||{})});
     hideLoading();
+    if(!res.success) alert("삭제 실패: " + (res.error||""));
     doLookup(); // 목록 새로고침
   } catch(e) {
     hideLoading();
@@ -2062,8 +2087,9 @@ async function approve(id){
   const openKeys = getOpenPersonKeys();
   showLoading("승인 처리 중...");
   try{
-    await apiCall({action:"updateStatus",id,status:"승인",rejectReason:""});
+    const res = await apiCall({action:"updateStatus",id,status:"승인",rejectReason:""});
     hideLoading();
+    if(!res.success) alert("처리 실패: " + (res.error||""));
     await renderAdminPanel(openKeys);
   }catch(e){ hideLoading(); alert("처리 실패"); }
 }
@@ -2074,8 +2100,9 @@ async function confirmReject(id){
   const openKeys = getOpenPersonKeys();
   showLoading("반려 처리 중...");
   try{
-    await apiCall({action:"updateStatus",id,status:"반려",rejectReason:reason});
+    const res = await apiCall({action:"updateStatus",id,status:"반려",rejectReason:reason});
     hideLoading();
+    if(!res.success) alert("처리 실패: " + (res.error||""));
     await renderAdminPanel(openKeys);
   }catch(e){ hideLoading(); alert("처리 실패"); }
 }
@@ -2083,8 +2110,9 @@ async function revert(id){
   const openKeys = getOpenPersonKeys();
   showLoading("처리 중...");
   try{
-    await apiCall({action:"updateStatus",id,status:"대기",rejectReason:""});
+    const res = await apiCall({action:"updateStatus",id,status:"대기",rejectReason:""});
     hideLoading();
+    if(!res.success) alert("처리 실패: " + (res.error||""));
     await renderAdminPanel(openKeys);
   }catch(e){ hideLoading(); alert("처리 실패"); }
 }
@@ -2392,7 +2420,9 @@ function clearMembers(){
   if(syncBox) { syncBox.style.background="#f0f9ff"; syncBox.style.borderColor="#bae6fd"; syncBox.style.color="#0369a1"; }
   renderMemberPanel();
   // Sheets에서도 초기화
-  apiCall({ action: "saveMembers", members: "[]" }).catch(()=>{});
+  apiCall({ action: "saveMembers", members: "[]" })
+    .then(r=>{ if(!r.ok && !r.success) alert("Sheets 명단 초기화 실패: " + (r.error||"")); })
+    .catch(()=>{});
 }
 
 load();
